@@ -2,11 +2,14 @@ package indexer
 
 import (
 	"bytes"
+	"encoding/binary"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 func writeTestFile(t *testing.T, root string, rel string, content []byte) {
@@ -622,5 +625,174 @@ func TestAIPathDetectionAndKinds(t *testing.T) {
 	}
 	if _, ok := langs["main.go"]; ok {
 		t.Fatalf("main.go must not be a supplemental doc")
+	}
+}
+
+type fakeDirEntry struct {
+	name  string
+	isDir bool
+	mode  fs.FileMode
+}
+
+func (f fakeDirEntry) Name() string               { return f.name }
+func (f fakeDirEntry) IsDir() bool                { return f.isDir }
+func (f fakeDirEntry) Type() fs.FileMode          { return f.mode }
+func (f fakeDirEntry) Info() (fs.FileInfo, error) { return nil, fs.ErrNotExist }
+
+func TestClassifyDirEntryIrregularCloudFiles(t *testing.T) {
+	root := t.TempDir()
+	filePath := filepath.Join(root, "cloud.dart")
+	if err := os.WriteFile(filePath, []byte("void main() {}\n"), 0o644); err != nil {
+		t.Fatalf("write cloud.dart: %v", err)
+	}
+	dirPath := filepath.Join(root, "cloud_dir")
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		t.Fatalf("mkdir cloud_dir: %v", err)
+	}
+
+	isDir, ok, reason := classifyDirEntry(filePath, fakeDirEntry{
+		name:  "cloud.dart",
+		isDir: false,
+		mode:  os.ModeIrregular,
+	})
+	if isDir || !ok || reason != "" {
+		t.Fatalf("irregular cloud file: got (%v, %v, %q), want (false, true, \"\")", isDir, ok, reason)
+	}
+
+	isDir, ok, reason = classifyDirEntry(dirPath, fakeDirEntry{
+		name:  "cloud_dir",
+		isDir: false,
+		mode:  os.ModeIrregular,
+	})
+	if !isDir || !ok || reason != "" {
+		t.Fatalf("irregular cloud dir: got (%v, %v, %q), want (true, true, \"\")", isDir, ok, reason)
+	}
+
+	isDir, ok, reason = classifyDirEntry(filePath, fakeDirEntry{
+		name:  "link",
+		isDir: false,
+		mode:  os.ModeSymlink,
+	})
+	if isDir || ok || reason != "symlink" {
+		t.Fatalf("symlink entry: got (%v, %v, %q), want (false, false, \"symlink\")", isDir, ok, reason)
+	}
+
+	isDir, ok, reason = classifyDirEntry(filePath, fakeDirEntry{
+		name:  "pipe",
+		isDir: false,
+		mode:  os.ModeNamedPipe,
+	})
+	if isDir || ok || reason != "" {
+		t.Fatalf("pipe entry: got (%v, %v, %q), want (false, false, \"\")", isDir, ok, reason)
+	}
+}
+
+func encodeUTF16Test(s string, le bool) []byte {
+	units := utf16.Encode([]rune(s))
+	buf := make([]byte, 2+len(units)*2)
+	if le {
+		buf[0], buf[1] = 0xFF, 0xFE
+		for i, u := range units {
+			binary.LittleEndian.PutUint16(buf[2+i*2:], u)
+		}
+	} else {
+		buf[0], buf[1] = 0xFE, 0xFF
+		for i, u := range units {
+			binary.BigEndian.PutUint16(buf[2+i*2:], u)
+		}
+	}
+	return buf
+}
+
+func TestUTF16BOMTextFilesIndexed(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "utf16le/main.go", encodeUTF16Test("package main\nfunc Hello() {}\n", true))
+	writeTestFile(t, root, "utf16be/config.json", encodeUTF16Test("{\"ok\":true}\n", false))
+	writeTestFile(t, root, "bin/raw.dat", []byte{0xFF, 0xFE, 0x00, 0x00, 0x41, 0x00})
+
+	res, err := IndexDirectory(root)
+	if err != nil {
+		t.Fatalf("IndexDirectory: %v", err)
+	}
+	leNode, ok := res.FilesByPath["utf16le/main.go"]
+	if !ok {
+		t.Fatalf("expected UTF-16 LE Go file to be indexed, FilesByPath=%v", keysOf(res.FilesByPath))
+	}
+	if leNode.Stats.Language != "Go" || leNode.Stats.SourceLineCount != 2 || leNode.Stats.SymbolCount < 1 {
+		t.Fatalf("unexpected UTF-16 LE stats: %+v", leNode.Stats)
+	}
+	beNode, ok := res.FilesByPath["utf16be/config.json"]
+	if !ok {
+		t.Fatalf("expected UTF-16 BE JSON file to be indexed")
+	}
+	if beNode.Stats.Language != "JSON" || beNode.Stats.LineCount != 1 {
+		t.Fatalf("unexpected UTF-16 BE stats: %+v", beNode.Stats)
+	}
+	if _, ok := res.FilesByPath["bin/raw.dat"]; ok {
+		t.Fatalf("expected UTF-16 payload with NUL code unit to remain binary")
+	}
+}
+
+func TestGitignoreUTF8BOMAndIncludeOverrides(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, ".gitignore", append([]byte{0xEF, 0xBB, 0xBF}, []byte("app/\nbackend/\n")...))
+	writeTestFile(t, root, "app/lib/main.dart", []byte("void main() {}\n"))
+	writeTestFile(t, root, "backend/src/server.js", []byte("export const ok = true;\n"))
+	writeTestFile(t, root, "docs/readme.md", []byte("# Docs\n"))
+	writeTestFile(t, root, "onlybin/icon.png", []byte("png"))
+	writeTestFile(t, root, "node_modules/pkg/a.js", []byte("const x = 1;\n"))
+
+	resDefault, err := IndexDirectory(root)
+	if err != nil {
+		t.Fatalf("IndexDirectory default: %v", err)
+	}
+	if _, ok := resDefault.FilesByPath["app/lib/main.dart"]; ok {
+		t.Fatalf("expected app/ to be gitignored even with UTF-8 BOM")
+	}
+	if _, ok := resDefault.FilesByPath["backend/src/server.js"]; ok {
+		t.Fatalf("expected backend/ to be gitignored")
+	}
+	if resDefault.SkippedDirs["app"] != "gitignored" || resDefault.SkippedDirs["backend"] != "gitignored" {
+		t.Fatalf("expected app and backend in SkippedDirs as gitignored, got %v", resDefault.SkippedDirs)
+	}
+	if resDefault.SkippedDirs["onlybin"] != "empty" {
+		t.Fatalf("expected onlybin in SkippedDirs as empty, got %v", resDefault.SkippedDirs)
+	}
+	if resDefault.SkippedDirs["node_modules"] != "hard-skipped" {
+		t.Fatalf("expected node_modules in SkippedDirs as hard-skipped, got %v", resDefault.SkippedDirs)
+	}
+	if resDefault.GitignoredDirCount != 2 {
+		t.Fatalf("GitignoredDirCount = %d, want 2", resDefault.GitignoredDirCount)
+	}
+
+	resOverride, err := IndexDirectoryWithOptions(root, []string{"!app/", "!node_modules/"})
+	if err != nil {
+		t.Fatalf("IndexDirectoryWithOptions override: %v", err)
+	}
+	if _, ok := resOverride.FilesByPath["app/lib/main.dart"]; !ok {
+		t.Fatalf("expected !app/ to override .gitignore and index app/lib/main.dart")
+	}
+	if _, ok := resOverride.FilesByPath["backend/src/server.js"]; ok {
+		t.Fatalf("expected backend/ to remain gitignored")
+	}
+	if _, ok := resOverride.FilesByPath["node_modules/pkg/a.js"]; ok {
+		t.Fatalf("hard-skipped node_modules must never be overridden")
+	}
+
+	resIncludeAll, err := IndexDirectoryWithConfig(root, IndexOptions{IncludeIgnored: true})
+	if err != nil {
+		t.Fatalf("IndexDirectoryWithConfig IncludeIgnored: %v", err)
+	}
+	if _, ok := resIncludeAll.FilesByPath["app/lib/main.dart"]; !ok {
+		t.Fatalf("expected app/lib/main.dart indexed when IncludeIgnored=true")
+	}
+	if _, ok := resIncludeAll.FilesByPath["backend/src/server.js"]; !ok {
+		t.Fatalf("expected backend/src/server.js indexed when IncludeIgnored=true")
+	}
+	if _, ok := resIncludeAll.FilesByPath["node_modules/pkg/a.js"]; ok {
+		t.Fatalf("hard-skipped node_modules must remain skipped even when IncludeIgnored=true")
+	}
+	if resIncludeAll.GitignoredDirCount != 0 {
+		t.Fatalf("expected GitignoredDirCount=0 when IncludeIgnored=true, got %d", resIncludeAll.GitignoredDirCount)
 	}
 }

@@ -559,6 +559,23 @@ body {
   white-space: nowrap;
 }
 
+.fs-entry-status {
+  font-size: 9.5px;
+  padding: 1px 4px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 2px;
+  color: var(--text-muted);
+  background-color: var(--bg-canvas);
+  flex-shrink: 0;
+  text-transform: lowercase;
+}
+
+.fs-entry-status.gitignored {
+  color: var(--accent);
+  border-color: var(--accent-tint);
+  background-color: var(--bg-active);
+}
+
 .fs-entry-actions {
   display: flex;
   align-items: center;

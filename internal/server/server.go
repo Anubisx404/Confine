@@ -36,13 +36,15 @@ type WorkspaceStats struct {
 }
 
 type TreeResponse struct {
-	RootPath    string               `json:"rootPath"`
-	ProjectName string               `json:"projectName"`
-	Preset      string               `json:"preset"`
-	Excludes    []string             `json:"excludes"`
-	Stats       WorkspaceStats       `json:"stats"`
-	CanvasRect  treemap.Rect         `json:"canvasRect"`
-	Nodes       []treemap.LayoutNode `json:"nodes"`
+	RootPath           string               `json:"rootPath"`
+	ProjectName        string               `json:"projectName"`
+	Preset             string               `json:"preset"`
+	Excludes           []string             `json:"excludes"`
+	IncludeIgnored     bool                 `json:"includeIgnored"`
+	GitignoredDirCount int                  `json:"gitignoredDirCount"`
+	Stats              WorkspaceStats       `json:"stats"`
+	CanvasRect         treemap.Rect         `json:"canvasRect"`
+	Nodes              []treemap.LayoutNode `json:"nodes"`
 }
 
 type FileResponse struct {
@@ -64,30 +66,35 @@ type MarkdownsResponse struct {
 }
 
 type OpenRequest struct {
-	Path     string   `json:"path"`
-	Excludes []string `json:"excludes"`
+	Path           string   `json:"path"`
+	Excludes       []string `json:"excludes"`
+	IncludeIgnored bool     `json:"includeIgnored"`
 }
 
 type OpenResponse struct {
-	Ok          bool           `json:"ok"`
-	RootPath    string         `json:"rootPath"`
-	ProjectName string         `json:"projectName"`
-	Excludes    []string       `json:"excludes"`
-	Stats       WorkspaceStats `json:"stats"`
+	Ok                 bool           `json:"ok"`
+	RootPath           string         `json:"rootPath"`
+	ProjectName        string         `json:"projectName"`
+	Excludes           []string       `json:"excludes"`
+	IncludeIgnored     bool           `json:"includeIgnored"`
+	GitignoredDirCount int            `json:"gitignoredDirCount"`
+	Stats              WorkspaceStats `json:"stats"`
 }
 
 type ExcludesRequest struct {
-	Excludes []string `json:"excludes"`
-	Add      string   `json:"add"`
-	Remove   string   `json:"remove"`
-	Clear    bool     `json:"clear"`
+	Excludes       []string `json:"excludes"`
+	Add            string   `json:"add"`
+	Remove         string   `json:"remove"`
+	Clear          bool     `json:"clear"`
+	IncludeIgnored *bool    `json:"includeIgnored"`
 }
 
 type FSEntry struct {
-	Name    string `json:"name"`
-	Path    string `json:"path"`
-	RelPath string `json:"relPath"`
-	IsDir   bool   `json:"isDir"`
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	RelPath     string `json:"relPath"`
+	IsDir       bool   `json:"isDir"`
+	IndexStatus string `json:"indexStatus,omitempty"`
 }
 
 type FSListResponse struct {
@@ -112,11 +119,12 @@ type errorResponse struct {
 }
 
 type Snapshot struct {
-	Tree     *indexer.TreeResult
-	Excludes []string
-	Layouts  map[string]*treemap.LayoutResult
-	Search   *search.Index
-	mu       sync.RWMutex
+	Tree           *indexer.TreeResult
+	Excludes       []string
+	IncludeIgnored bool
+	Layouts        map[string]*treemap.LayoutResult
+	Search         *search.Index
+	mu             sync.RWMutex
 }
 
 type Server struct {
@@ -135,22 +143,30 @@ func NewServer(rootPath string, addr string) (*Server, error) {
 }
 
 func NewServerWithOptions(rootPath string, addr string, excludes []string) (*Server, error) {
+	return NewServerWithConfig(rootPath, addr, indexer.IndexOptions{Excludes: excludes})
+}
+
+func NewServerWithConfig(rootPath string, addr string, opts indexer.IndexOptions) (*Server, error) {
 	s := &Server{
 		Addr:             addr,
 		WebDir:           resolveWebDir(""),
 		FolderPickerFunc: defaultPickFolder,
 	}
-	if err := s.OpenWorkspaceWithExcludes(rootPath, excludes); err != nil {
+	if err := s.OpenWorkspaceWithConfig(rootPath, opts); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
 func (s *Server) OpenWorkspace(rootPath string) error {
-	return s.OpenWorkspaceWithExcludes(rootPath, nil)
+	return s.OpenWorkspaceWithConfig(rootPath, indexer.IndexOptions{})
 }
 
 func (s *Server) OpenWorkspaceWithExcludes(rootPath string, excludes []string) error {
+	return s.OpenWorkspaceWithConfig(rootPath, indexer.IndexOptions{Excludes: excludes})
+}
+
+func (s *Server) OpenWorkspaceWithConfig(rootPath string, opts indexer.IndexOptions) error {
 	trimmed := strings.TrimSpace(rootPath)
 	if trimmed == "" {
 		return errors.New("workspace path cannot be empty")
@@ -167,12 +183,15 @@ func (s *Server) OpenWorkspaceWithExcludes(rootPath string, excludes []string) e
 		return errors.New("workspace path must be a directory")
 	}
 
-	normExcludes := indexer.NormalizeExcludes(excludes)
+	normOpts := indexer.IndexOptions{
+		Excludes:       indexer.NormalizeExcludes(opts.Excludes),
+		IncludeIgnored: opts.IncludeIgnored,
+	}
 
 	s.openMu.Lock()
 	defer s.openMu.Unlock()
 
-	snap, err := buildSnapshot(absRoot, normExcludes)
+	snap, err := buildSnapshot(absRoot, normOpts)
 	if err != nil {
 		return fmt.Errorf("failed to index workspace: %w", err)
 	}
@@ -181,9 +200,12 @@ func (s *Server) OpenWorkspaceWithExcludes(rootPath string, excludes []string) e
 	return nil
 }
 
-func buildSnapshot(rootPath string, excludes []string) (*Snapshot, error) {
-	normExcludes := indexer.NormalizeExcludes(excludes)
-	tree, err := indexer.IndexDirectoryWithOptions(rootPath, normExcludes)
+func buildSnapshot(rootPath string, opts indexer.IndexOptions) (*Snapshot, error) {
+	normExcludes := indexer.NormalizeExcludes(opts.Excludes)
+	tree, err := indexer.IndexDirectoryWithConfig(rootPath, indexer.IndexOptions{
+		Excludes:       normExcludes,
+		IncludeIgnored: opts.IncludeIgnored,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -194,10 +216,11 @@ func buildSnapshot(rootPath string, excludes []string) (*Snapshot, error) {
 	}
 
 	return &Snapshot{
-		Tree:     tree,
-		Excludes: normExcludes,
-		Layouts:  map[string]*treemap.LayoutResult{"sloc": slocLayout},
-		Search:   searchIdx,
+		Tree:           tree,
+		Excludes:       normExcludes,
+		IncludeIgnored: opts.IncludeIgnored,
+		Layouts:        map[string]*treemap.LayoutResult{"sloc": slocLayout},
+		Search:         searchIdx,
 	}, nil
 }
 
@@ -274,13 +297,15 @@ func (s *Server) handleTree(w http.ResponseWriter, r *http.Request) {
 		respPreset = preset
 	}
 	writeJSON(w, http.StatusOK, TreeResponse{
-		RootPath:    snap.Tree.RootPath,
-		ProjectName: snap.Tree.ProjectName,
-		Preset:      respPreset,
-		Excludes:    copyStrings(snap.Excludes),
-		Stats:       statsFromTree(snap.Tree),
-		CanvasRect:  layout.CanvasRect,
-		Nodes:       nodes,
+		RootPath:           snap.Tree.RootPath,
+		ProjectName:        snap.Tree.ProjectName,
+		Preset:             respPreset,
+		Excludes:           copyStrings(snap.Excludes),
+		IncludeIgnored:     snap.IncludeIgnored,
+		GitignoredDirCount: snap.Tree.GitignoredDirCount,
+		Stats:              statsFromTree(snap.Tree),
+		CanvasRect:         layout.CanvasRect,
+		Nodes:              nodes,
 	})
 }
 
@@ -348,8 +373,9 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	totalLines, sloc, lines := indexer.CountLines(lang, data)
-	analysis := analyzer.Analyze(lang, string(data))
+	normalized, _ := indexer.NormalizeTextContent(data)
+	totalLines, sloc, lines := indexer.CountLines(lang, normalized)
+	analysis := analyzer.Analyze(lang, string(normalized))
 	writeJSON(w, http.StatusOK, FileResponse{
 		Path:            relSlash,
 		Name:            fileName,
@@ -429,17 +455,22 @@ func (s *Server) handleOpen(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "path is required")
 		return
 	}
-	if err := s.OpenWorkspaceWithExcludes(req.Path, req.Excludes); err != nil {
+	if err := s.OpenWorkspaceWithConfig(req.Path, indexer.IndexOptions{
+		Excludes:       req.Excludes,
+		IncludeIgnored: req.IncludeIgnored,
+	}); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	snap := s.snapshot.Load()
 	writeJSON(w, http.StatusOK, OpenResponse{
-		Ok:          true,
-		RootPath:    snap.Tree.RootPath,
-		ProjectName: snap.Tree.ProjectName,
-		Excludes:    copyStrings(snap.Excludes),
-		Stats:       statsFromTree(snap.Tree),
+		Ok:                 true,
+		RootPath:           snap.Tree.RootPath,
+		ProjectName:        snap.Tree.ProjectName,
+		Excludes:           copyStrings(snap.Excludes),
+		IncludeIgnored:     snap.IncludeIgnored,
+		GitignoredDirCount: snap.Tree.GitignoredDirCount,
+		Stats:              statsFromTree(snap.Tree),
 	})
 }
 
@@ -490,7 +521,15 @@ func (s *Server) handleExcludes(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	newSnap, err := buildSnapshot(snap.Tree.RootPath, next)
+	nextIncludeIgnored := snap.IncludeIgnored
+	if req.IncludeIgnored != nil {
+		nextIncludeIgnored = *req.IncludeIgnored
+	}
+
+	newSnap, err := buildSnapshot(snap.Tree.RootPath, indexer.IndexOptions{
+		Excludes:       next,
+		IncludeIgnored: nextIncludeIgnored,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to re-index workspace: %v", err))
 		return
@@ -498,11 +537,13 @@ func (s *Server) handleExcludes(w http.ResponseWriter, r *http.Request) {
 	s.snapshot.Store(newSnap)
 
 	writeJSON(w, http.StatusOK, OpenResponse{
-		Ok:          true,
-		RootPath:    newSnap.Tree.RootPath,
-		ProjectName: newSnap.Tree.ProjectName,
-		Excludes:    copyStrings(newSnap.Excludes),
-		Stats:       statsFromTree(newSnap.Tree),
+		Ok:                 true,
+		RootPath:           newSnap.Tree.RootPath,
+		ProjectName:        newSnap.Tree.ProjectName,
+		Excludes:           copyStrings(newSnap.Excludes),
+		IncludeIgnored:     newSnap.IncludeIgnored,
+		GitignoredDirCount: newSnap.Tree.GitignoredDirCount,
+		Stats:              statsFromTree(newSnap.Tree),
 	})
 }
 
@@ -572,17 +613,20 @@ func (s *Server) handleFS(w http.ResponseWriter, r *http.Request) {
 		}
 
 		relPath := ""
+		indexStatus := ""
 		if activeRoot != "" {
 			if rel, relErr := filepath.Rel(activeRoot, full); relErr == nil && rel != "." && !isEscapingRel(rel) {
 				relPath = filepath.ToSlash(rel)
+				indexStatus = resolveEntryIndexStatus(snap.Tree, relPath, isDir)
 			}
 		}
 
 		entries = append(entries, FSEntry{
-			Name:    name,
-			Path:    full,
-			RelPath: relPath,
-			IsDir:   isDir,
+			Name:        name,
+			Path:        full,
+			RelPath:     relPath,
+			IsDir:       isDir,
+			IndexStatus: indexStatus,
 		})
 	}
 
@@ -1190,6 +1234,39 @@ func nonNilCalls(v []analyzer.CallMetric) []analyzer.CallMetric {
 	return v
 }
 
+func resolveEntryIndexStatus(tree *indexer.TreeResult, relPath string, isDir bool) string {
+	if tree == nil || relPath == "" {
+		return ""
+	}
+	if isDir {
+		if _, ok := tree.DirsByPath[relPath]; ok {
+			return "indexed"
+		}
+		if reason, ok := tree.SkippedDirs[relPath]; ok {
+			return reason
+		}
+	} else {
+		if _, ok := tree.FilesByPath[relPath]; ok {
+			return "indexed"
+		}
+	}
+	cur := path.Dir(relPath)
+	for cur != "." && cur != "/" && cur != "" {
+		if reason, ok := tree.SkippedDirs[cur]; ok {
+			return reason
+		}
+		next := path.Dir(cur)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	if isDir {
+		return "empty"
+	}
+	return ""
+}
+
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -1197,6 +1274,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_, _ = w.Write(data)
 }

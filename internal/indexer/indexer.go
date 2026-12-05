@@ -38,17 +38,26 @@ type Node struct {
 	Children []*Node                 `json:"children,omitempty"`
 }
 
+type IndexOptions struct {
+	Excludes       []string
+	IncludeIgnored bool
+}
+
 type TreeResult struct {
-	RootPath    string           `json:"rootPath"`
-	ProjectName string           `json:"projectName"`
-	Root        *Node            `json:"root"`
-	FlatNodes   []*Node          `json:"-"`
-	FilesByPath map[string]*Node `json:"-"`
-	TotalFiles  int              `json:"totalFiles"`
-	TotalDirs   int              `json:"totalDirs"`
-	TotalLines  int              `json:"totalLines"`
-	TotalSLOC   int              `json:"totalSloc"`
-	TotalBytes  int64            `json:"totalBytes"`
+	RootPath           string            `json:"rootPath"`
+	ProjectName        string            `json:"projectName"`
+	Root               *Node             `json:"root"`
+	FlatNodes          []*Node           `json:"-"`
+	FilesByPath        map[string]*Node  `json:"-"`
+	DirsByPath         map[string]*Node  `json:"-"`
+	IncludeIgnored     bool              `json:"includeIgnored"`
+	SkippedDirs        map[string]string `json:"skippedDirs,omitempty"`
+	GitignoredDirCount int               `json:"gitignoredDirCount"`
+	TotalFiles         int               `json:"totalFiles"`
+	TotalDirs          int               `json:"totalDirs"`
+	TotalLines         int               `json:"totalLines"`
+	TotalSLOC          int               `json:"totalSloc"`
+	TotalBytes         int64             `json:"totalBytes"`
 }
 
 type fileTask struct {
@@ -66,6 +75,7 @@ func emptyAnalysis() analyzer.AnalysisResult {
 
 type excludeEntry struct {
 	pattern string
+	inner   string
 	trimmed string
 	prefix  string
 	rule    gitignoreRule
@@ -86,6 +96,11 @@ func NormalizeExcludes(excludes []string) []string {
 	for _, raw := range excludes {
 		p := strings.TrimSpace(raw)
 		p = strings.ReplaceAll(p, "\\", "/")
+		neg := false
+		if strings.HasPrefix(p, "!") {
+			neg = true
+			p = strings.TrimSpace(p[1:])
+		}
 		for {
 			if strings.HasPrefix(p, "./") {
 				p = p[2:]
@@ -100,6 +115,9 @@ func NormalizeExcludes(excludes []string) []string {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
+		}
+		if neg {
+			p = "!" + p
 		}
 		if _, ok := seen[p]; ok {
 			continue
@@ -133,52 +151,70 @@ func newExcludeMatcher(excludes []string) excludeMatcher {
 		if hasRule {
 			rule = rules[0]
 		}
-		trimmed := strings.TrimSuffix(pat, "/")
+		negated := hasRule && rule.negated
+		inner := pat
+		if negated {
+			inner = strings.TrimPrefix(pat, "!")
+		}
+		trimmed := strings.TrimSuffix(inner, "/")
 		prefix := ""
 		if trimmed != "" {
 			prefix = trimmed + "/"
 		}
 		entries = append(entries, excludeEntry{
 			pattern: pat,
+			inner:   inner,
 			trimmed: trimmed,
 			prefix:  prefix,
 			rule:    rule,
 			hasRule: hasRule,
-			negated: hasRule && rule.negated,
+			negated: negated,
 		})
 	}
 	return excludeMatcher{entries: entries}
 }
 
-func (m excludeMatcher) isExcluded(relPath string, name string, isDir bool) bool {
+func (m excludeMatcher) evaluate(relPath string, name string, isDir bool) (bool, bool) {
 	if len(m.entries) == 0 {
-		return false
+		return false, false
 	}
 	excluded := false
+	forceIncluded := false
 	for _, entry := range m.entries {
 		if entry.negated {
-			if entry.hasRule && matchRule(entry.rule, relPath, isDir) {
+			if matchesExcludeEntry(entry, relPath, name, isDir) {
 				excluded = false
+				forceIncluded = true
 			}
 			continue
 		}
 		if matchesExcludeEntry(entry, relPath, name, isDir) {
 			excluded = true
+			forceIncluded = false
 		}
 	}
+	return excluded, forceIncluded
+}
+
+func (m excludeMatcher) isExcluded(relPath string, name string, isDir bool) bool {
+	excluded, _ := m.evaluate(relPath, name, isDir)
 	return excluded
 }
 
 func matchesExcludeEntry(entry excludeEntry, relPath string, name string, isDir bool) bool {
-	pat := entry.pattern
+	pat := entry.inner
 	trimmed := entry.trimmed
-	if relPath == pat || (trimmed != "" && relPath == trimmed) {
-		return true
-	}
+	dirOnly := entry.hasRule && entry.rule.dirOnly
 	if entry.prefix != "" && strings.HasPrefix(relPath, entry.prefix) {
 		return true
 	}
-	if name == pat || (trimmed != "" && name == trimmed) {
+	if dirOnly && !isDir {
+		return false
+	}
+	if relPath == pat || (trimmed != "" && relPath == trimmed) {
+		return true
+	}
+	if !strings.Contains(trimmed, "/") && (name == pat || (trimmed != "" && name == trimmed)) {
 		return true
 	}
 	if ok, err := path.Match(pat, name); err == nil && ok {
@@ -194,10 +230,14 @@ func matchesExcludeEntry(entry excludeEntry, relPath string, name string, isDir 
 }
 
 func IndexDirectory(rootPath string) (*TreeResult, error) {
-	return IndexDirectoryWithOptions(rootPath, nil)
+	return IndexDirectoryWithConfig(rootPath, IndexOptions{})
 }
 
 func IndexDirectoryWithOptions(rootPath string, excludes []string) (*TreeResult, error) {
+	return IndexDirectoryWithConfig(rootPath, IndexOptions{Excludes: excludes})
+}
+
+func IndexDirectoryWithConfig(rootPath string, opts IndexOptions) (*TreeResult, error) {
 	if strings.TrimSpace(rootPath) == "" {
 		return nil, fmt.Errorf("root path cannot be empty")
 	}
@@ -231,7 +271,8 @@ func IndexDirectoryWithOptions(rootPath string, excludes []string) (*TreeResult,
 		workers = 1
 	}
 
-	matcher := newExcludeMatcher(excludes)
+	matcher := newExcludeMatcher(opts.Excludes)
+	skippedDirs := make(map[string]string)
 	taskCh := make(chan fileTask, workers*4)
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
@@ -244,7 +285,7 @@ func IndexDirectoryWithOptions(rootPath string, excludes []string) (*TreeResult,
 		}()
 	}
 
-	walkErr := walkDirTree(absRoot, rootNode, nil, matcher, taskCh, true)
+	walkErr := walkDirTree(absRoot, rootNode, nil, matcher, opts.IncludeIgnored, skippedDirs, taskCh, true)
 	close(taskCh)
 	wg.Wait()
 
@@ -252,24 +293,74 @@ func IndexDirectoryWithOptions(rootPath string, excludes []string) (*TreeResult,
 		return nil, walkErr
 	}
 
-	pruneAndAggregate(rootNode)
+	pruneAndAggregate(rootNode, skippedDirs)
+
+	gitignoredCount := 0
+	for _, reason := range skippedDirs {
+		if reason == "gitignored" {
+			gitignoredCount++
+		}
+	}
 
 	result := &TreeResult{
-		RootPath:    absRoot,
-		ProjectName: projectName,
-		Root:        rootNode,
-		FlatNodes:   make([]*Node, 0),
-		FilesByPath: make(map[string]*Node),
+		RootPath:           absRoot,
+		ProjectName:        projectName,
+		Root:               rootNode,
+		FlatNodes:          make([]*Node, 0),
+		FilesByPath:        make(map[string]*Node),
+		DirsByPath:         make(map[string]*Node),
+		IncludeIgnored:     opts.IncludeIgnored,
+		SkippedDirs:        skippedDirs,
+		GitignoredDirCount: gitignoredCount,
 	}
 	assignIDsAndBuildIndexes(rootNode, 0, result)
 	return result, nil
 }
 
-func walkDirTree(dirAbsPath string, dirNode *Node, scopes gitignoreStack, matcher excludeMatcher, taskCh chan<- fileTask, isRoot bool) error {
+func classifyDirEntry(fullPath string, entry os.DirEntry) (bool, bool, string) {
+	mode := entry.Type()
+	if mode&os.ModeSymlink != 0 {
+		return false, false, "symlink"
+	}
+	if entry.IsDir() {
+		return true, true, ""
+	}
+	if mode.IsRegular() {
+		return false, true, ""
+	}
+	if mode&(os.ModeDevice|os.ModeCharDevice|os.ModeNamedPipe|os.ModeSocket) != 0 {
+		return false, false, ""
+	}
+	info, err := os.Stat(fullPath)
+	if err != nil {
+		return false, false, "unreadable"
+	}
+	if info.IsDir() {
+		return true, true, ""
+	}
+	if info.Mode()&(os.ModeDevice|os.ModeCharDevice|os.ModeNamedPipe|os.ModeSocket) != 0 {
+		return false, false, ""
+	}
+	return false, true, ""
+}
+
+func walkDirTree(
+	dirAbsPath string,
+	dirNode *Node,
+	scopes gitignoreStack,
+	matcher excludeMatcher,
+	includeIgnored bool,
+	skippedDirs map[string]string,
+	taskCh chan<- fileTask,
+	isRoot bool,
+) error {
 	entries, err := os.ReadDir(dirAbsPath)
 	if err != nil {
 		if isRoot {
 			return fmt.Errorf("read root directory: %w", err)
+		}
+		if dirNode.RelPath != "" {
+			skippedDirs[dirNode.RelPath] = "unreadable"
 		}
 		return nil
 	}
@@ -279,48 +370,63 @@ func walkDirTree(dirAbsPath string, dirNode *Node, scopes gitignoreStack, matche
 	})
 
 	activeScopes := scopes
-	for _, entry := range entries {
-		if entry.Name() == ".gitignore" && !entry.IsDir() && entry.Type()&os.ModeSymlink == 0 {
-			if scope, ok := loadGitignoreScope(dirAbsPath, dirNode.RelPath); ok {
-				activeScopes = append(scopes[:len(scopes):len(scopes)], scope)
+	if !includeIgnored {
+		for _, entry := range entries {
+			if entry.Name() == ".gitignore" && !entry.IsDir() && entry.Type()&os.ModeSymlink == 0 {
+				if scope, ok := loadGitignoreScope(dirAbsPath, dirNode.RelPath); ok {
+					activeScopes = append(scopes[:len(scopes):len(scopes)], scope)
+				}
+				break
 			}
-			break
 		}
 	}
 
 	children := make([]*Node, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
-		mode := entry.Type()
-		if mode&os.ModeSymlink != 0 {
-			continue
-		}
-
-		isDir := entry.IsDir()
-		if !isDir && !mode.IsRegular() {
-			continue
-		}
-
-		if isHardSkipped(name, isDir) {
-			continue
-		}
-
 		relPath := name
 		if dirNode.RelPath != "" {
 			relPath = filepath.ToSlash(dirNode.RelPath + "/" + name)
 		} else {
 			relPath = filepath.ToSlash(name)
 		}
-
-		if activeScopes.isIgnored(relPath, isDir) {
-			continue
-		}
-
-		if matcher.isExcluded(relPath, name, isDir) {
-			continue
-		}
-
 		fullPath := filepath.Join(dirAbsPath, name)
+
+		isDir, ok, skipReason := classifyDirEntry(fullPath, entry)
+		if !ok {
+			if skipReason == "symlink" {
+				if st, stErr := os.Stat(fullPath); stErr == nil && st.IsDir() {
+					skippedDirs[relPath] = "symlink"
+				}
+			} else if skipReason == "unreadable" && entry.IsDir() {
+				skippedDirs[relPath] = "unreadable"
+			}
+			continue
+		}
+
+		if isHardSkipped(name, isDir) {
+			if isDir {
+				skippedDirs[relPath] = "hard-skipped"
+			}
+			continue
+		}
+
+		excluded, forceIncluded := matcher.evaluate(relPath, name, isDir)
+
+		if !includeIgnored && !forceIncluded && activeScopes.isIgnored(relPath, isDir) {
+			if isDir {
+				skippedDirs[relPath] = "gitignored"
+			}
+			continue
+		}
+
+		if excluded {
+			if isDir {
+				skippedDirs[relPath] = "excluded"
+			}
+			continue
+		}
+
 		if isDir {
 			childDir := &Node{
 				Name:     name,
@@ -329,7 +435,7 @@ func walkDirTree(dirAbsPath string, dirNode *Node, scopes gitignoreStack, matche
 				Depth:    dirNode.Depth + 1,
 				Analysis: emptyAnalysis(),
 			}
-			_ = walkDirTree(fullPath, childDir, activeScopes, matcher, taskCh, false)
+			_ = walkDirTree(fullPath, childDir, activeScopes, matcher, includeIgnored, skippedDirs, taskCh, false)
 			children = append(children, childDir)
 			continue
 		}
@@ -367,8 +473,9 @@ func processFileTask(task fileTask) {
 		return
 	}
 
-	totalLines, sloc, lines := CountLines(lang, content)
-	analysis := analyzer.Analyze(lang, string(content))
+	normalized, _ := NormalizeTextContent(content)
+	totalLines, sloc, lines := CountLines(lang, normalized)
+	analysis := analyzer.Analyze(lang, string(normalized))
 
 	task.node.Lines = lines
 	task.node.Analysis = analysis
@@ -383,7 +490,7 @@ func processFileTask(task fileTask) {
 	}
 }
 
-func pruneAndAggregate(node *Node) bool {
+func pruneAndAggregate(node *Node, skippedDirs map[string]string) bool {
 	if !node.IsDir {
 		return node.Stats.Language != ""
 	}
@@ -393,7 +500,7 @@ func pruneAndAggregate(node *Node) bool {
 	var lineCount, slocCount, symbolCount, importCount, descCount int
 
 	for _, child := range node.Children {
-		if !pruneAndAggregate(child) {
+		if !pruneAndAggregate(child, skippedDirs) {
 			continue
 		}
 		kept = append(kept, child)
@@ -417,6 +524,11 @@ func pruneAndAggregate(node *Node) bool {
 	}
 
 	if node.Depth > 0 && len(kept) == 0 {
+		if skippedDirs != nil && node.RelPath != "" {
+			if _, exists := skippedDirs[node.RelPath]; !exists {
+				skippedDirs[node.RelPath] = "empty"
+			}
+		}
 		return false
 	}
 	return true
@@ -429,6 +541,9 @@ func assignIDsAndBuildIndexes(node *Node, parentID uint32, result *TreeResult) {
 
 	if node.IsDir {
 		result.TotalDirs++
+		if node.RelPath != "" {
+			result.DirsByPath[node.RelPath] = node
+		}
 		for _, child := range node.Children {
 			assignIDsAndBuildIndexes(child, node.ID, result)
 		}

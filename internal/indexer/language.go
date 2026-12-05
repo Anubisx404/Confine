@@ -2,8 +2,11 @@ package indexer
 
 import (
 	"bytes"
+	"encoding/binary"
 	"path/filepath"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 var binaryExtensions = map[string]struct{}{
@@ -103,8 +106,60 @@ func hasNulByte(content []byte) bool {
 	return bytes.IndexByte(content[:limit], 0) >= 0
 }
 
+func decodeUTF16WithBOM(content []byte) ([]byte, bool) {
+	if len(content) < 2 || len(content)%2 != 0 {
+		return nil, false
+	}
+	var order binary.ByteOrder
+	if content[0] == 0xFF && content[1] == 0xFE {
+		order = binary.LittleEndian
+	} else if content[0] == 0xFE && content[1] == 0xFF {
+		order = binary.BigEndian
+	} else {
+		return nil, false
+	}
+
+	unitsLen := (len(content) - 2) / 2
+	checkLimit := unitsLen
+	if checkLimit > 4096 {
+		checkLimit = 4096
+	}
+	units := make([]uint16, unitsLen)
+	for i := 0; i < unitsLen; i++ {
+		u := order.Uint16(content[2+i*2 : 4+i*2])
+		if i < checkLimit && u == 0 {
+			return nil, false
+		}
+		units[i] = u
+	}
+
+	runes := utf16.Decode(units)
+	var out bytes.Buffer
+	out.Grow(len(runes))
+	var buf [utf8.UTFMax]byte
+	for _, r := range runes {
+		n := utf8.EncodeRune(buf[:], r)
+		out.Write(buf[:n])
+	}
+	return out.Bytes(), true
+}
+
+func NormalizeTextContent(content []byte) ([]byte, bool) {
+	if decoded, ok := decodeUTF16WithBOM(content); ok {
+		return decoded, true
+	}
+	if bytes.HasPrefix(content, []byte{0xEF, 0xBB, 0xBF}) {
+		return content[3:], false
+	}
+	return content, false
+}
+
 func DetectLanguage(fileName string, content []byte) (string, bool) {
-	if isKnownBinaryExtension(fileName) || hasNulByte(content) {
+	if isKnownBinaryExtension(fileName) {
+		return "", true
+	}
+	normalized, _ := NormalizeTextContent(content)
+	if hasNulByte(normalized) {
 		return "", true
 	}
 
@@ -128,7 +183,12 @@ func CountLines(language string, content []byte) (int, int, []string) {
 		return 0, 0, []string{}
 	}
 
-	text := strings.ReplaceAll(string(content), "\r\n", "\n")
+	normalized, _ := NormalizeTextContent(content)
+	if len(normalized) == 0 {
+		return 0, 0, []string{}
+	}
+
+	text := strings.ReplaceAll(string(normalized), "\r\n", "\n")
 	text = strings.TrimSuffix(text, "\n")
 	lines := strings.Split(text, "\n")
 	totalLines := len(lines)

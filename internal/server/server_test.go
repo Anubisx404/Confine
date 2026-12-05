@@ -814,3 +814,103 @@ func TestMarkdownsIncludesAIAgentFiles(t *testing.T) {
 		t.Fatalf("main.go must not appear in markdowns catalog")
 	}
 }
+
+func TestIncludeIgnoredAndFSIndexStatus(t *testing.T) {
+	ws := createSampleWorkspace(t)
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	writeFile(".gitignore", "app/\nbackend/\n")
+	writeFile("app/lib/main.dart", "void main() {}\n")
+	writeFile("backend/src/server.js", "export const ok = true;\n")
+	writeFile("assets_only/logo.png", "png")
+
+	srv, err := NewServer(ws, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	h := srv.Handler()
+
+	recTree := httptest.NewRecorder()
+	h.ServeHTTP(recTree, httptest.NewRequest(http.MethodGet, "/api/tree", nil))
+	if recTree.Code != http.StatusOK {
+		t.Fatalf("GET /api/tree status = %d", recTree.Code)
+	}
+	if cc := recTree.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+	var treeResp TreeResponse
+	if err := json.Unmarshal(recTree.Body.Bytes(), &treeResp); err != nil {
+		t.Fatalf("decode treeResp: %v", err)
+	}
+	if treeResp.IncludeIgnored || treeResp.GitignoredDirCount != 2 {
+		t.Fatalf("unexpected treeResp ignored metadata: includeIgnored=%v count=%d", treeResp.IncludeIgnored, treeResp.GitignoredDirCount)
+	}
+
+	recFS := httptest.NewRecorder()
+	h.ServeHTTP(recFS, httptest.NewRequest(http.MethodGet, "/api/fs", nil))
+	if recFS.Code != http.StatusOK {
+		t.Fatalf("GET /api/fs status = %d", recFS.Code)
+	}
+	var fsResp FSListResponse
+	if err := json.Unmarshal(recFS.Body.Bytes(), &fsResp); err != nil {
+		t.Fatalf("decode fsResp: %v", err)
+	}
+	statusByName := make(map[string]string, len(fsResp.Entries))
+	for _, e := range fsResp.Entries {
+		statusByName[e.Name] = e.IndexStatus
+	}
+	if statusByName["pkg"] != "indexed" || statusByName["app"] != "gitignored" || statusByName["backend"] != "gitignored" || statusByName["assets_only"] != "empty" {
+		t.Fatalf("unexpected FS index statuses: %v", statusByName)
+	}
+
+	addOverrideBody, _ := json.Marshal(ExcludesRequest{Add: "!app/"})
+	recOverride := httptest.NewRecorder()
+	h.ServeHTTP(recOverride, httptest.NewRequest(http.MethodPost, "/api/excludes", bytes.NewReader(addOverrideBody)))
+	if recOverride.Code != http.StatusOK {
+		t.Fatalf("POST /api/excludes !app/ status = %d, body = %s", recOverride.Code, recOverride.Body.String())
+	}
+	var ovResp OpenResponse
+	if err := json.Unmarshal(recOverride.Body.Bytes(), &ovResp); err != nil {
+		t.Fatalf("decode ovResp: %v", err)
+	}
+	if ovResp.GitignoredDirCount != 1 {
+		t.Fatalf("expected GitignoredDirCount=1 after !app/, got %d", ovResp.GitignoredDirCount)
+	}
+
+	trueVal := true
+	toggleBody, _ := json.Marshal(ExcludesRequest{IncludeIgnored: &trueVal})
+	recToggle := httptest.NewRecorder()
+	h.ServeHTTP(recToggle, httptest.NewRequest(http.MethodPost, "/api/excludes", bytes.NewReader(toggleBody)))
+	if recToggle.Code != http.StatusOK {
+		t.Fatalf("POST /api/excludes includeIgnored=true status = %d", recToggle.Code)
+	}
+	var togResp OpenResponse
+	if err := json.Unmarshal(recToggle.Body.Bytes(), &togResp); err != nil {
+		t.Fatalf("decode togResp: %v", err)
+	}
+	if !togResp.IncludeIgnored || togResp.GitignoredDirCount != 0 {
+		t.Fatalf("unexpected toggle response: %+v", togResp)
+	}
+
+	recFS2 := httptest.NewRecorder()
+	h.ServeHTTP(recFS2, httptest.NewRequest(http.MethodGet, "/api/fs", nil))
+	var fsResp2 FSListResponse
+	if err := json.Unmarshal(recFS2.Body.Bytes(), &fsResp2); err != nil {
+		t.Fatalf("decode fsResp2: %v", err)
+	}
+	statusByName2 := make(map[string]string, len(fsResp2.Entries))
+	for _, e := range fsResp2.Entries {
+		statusByName2[e.Name] = e.IndexStatus
+	}
+	if statusByName2["app"] != "indexed" || statusByName2["backend"] != "indexed" {
+		t.Fatalf("expected app and backend indexed after includeIgnored=true, got %v", statusByName2)
+	}
+}

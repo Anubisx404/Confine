@@ -74,6 +74,7 @@ func loadGitignoreScope(dirAbsPath string, baseRel string) (gitignoreScope, bool
 }
 
 func parseGitignoreContent(content string) []gitignoreRule {
+	content = strings.TrimPrefix(content, "\xef\xbb\xbf")
 	rawLines := strings.Split(content, "\n")
 	rules := make([]gitignoreRule, 0, len(rawLines))
 	for _, line := range rawLines {

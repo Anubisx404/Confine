@@ -2253,7 +2253,7 @@
 
         if (n.isDir) {
           if (screenW < 6 && screenH < 6) continue;
-          if (screenW >= 42 && screenH >= 22 && n.depth > 0) {
+          if (screenW >= 32 && screenH >= 18 && n.depth > 0) {
             lod0Candidates.push({
               node: n,
               idx: idx,
@@ -2400,35 +2400,61 @@
       ctx.font = "600 10.5px " + MONO_FONT;
       ctx.textBaseline = "middle";
 
+      const findCollider = (box) => {
+        for (let j = 0; j < placed.length; j += 1) {
+          if (rectsOverlap(box, placed[j])) {
+            return placed[j];
+          }
+        }
+        return null;
+      };
+
       let drawn = 0;
-      for (let i = 0; i < candidates.length && drawn < 85; i += 1) {
+      for (let i = 0; i < candidates.length && drawn < 140; i += 1) {
         const c = candidates[i];
         const n = c.node;
         const hits = this.countDirSearchHits(c.idx);
-        const maxLabelW = Math.min(240, Math.max(48, c.screenW - 8));
-        const labelText = truncateText(ctx, n.name || n.relPath, maxLabelW - (hits > 0 ? 44 : 18));
+        const maxLabelW = Math.min(240, Math.max(36, c.screenW - 6));
+        const labelText = truncateText(ctx, n.name || n.relPath, maxLabelW - (hits > 0 ? 44 : 16));
         if (!labelText) continue;
 
         const textW = ctx.measureText(labelText).width;
         const badgeText = hits > 0 ? String(hits) : "";
         const badgeW = hits > 0 ? ctx.measureText(badgeText).width + 10 : 0;
-        const tagW = Math.min(c.screenW - 4, textW + 20 + badgeW);
-        const tagH = 18;
-        if (tagW < 28) continue;
+        const tagW = Math.min(c.screenW - 4, textW + 18 + badgeW);
+        const tagH = 16;
+        if (tagW < 24) continue;
 
-        const px = Math.round(clamp(c.p0.x + 4, 4, this.vpW - tagW - 4)) + 0.5;
-        const py = Math.round(clamp(c.p0.y + 4, 4, this.vpH - tagH - 4)) + 0.5;
+        let px = Math.round(clamp(c.p0.x + 3, 4, this.vpW - tagW - 4)) + 0.5;
+        let py = Math.round(clamp(c.p0.y + 2, 4, this.vpH - tagH - 4)) + 0.5;
         if (px + tagW < c.minX || px > c.maxX || py + tagH < c.minY || py > c.maxY) continue;
 
-        const box = { x: px - 2, y: py - 2, w: tagW + 4, h: tagH + 4 };
-        let overlaps = false;
-        for (let j = 0; j < placed.length; j += 1) {
-          if (rectsOverlap(box, placed[j])) {
-            overlaps = true;
-            break;
+        let box = { x: px - 1, y: py - 1, w: tagW + 2, h: tagH + 2 };
+        let collider = findCollider(box);
+        if (collider) {
+          let resolved = false;
+          const belowY = Math.round(collider.y + collider.h + 1) + 0.5;
+          if (belowY >= c.minY && belowY + tagH <= Math.min(c.maxY - 1, this.vpH - 4)) {
+            const belowBox = { x: px - 1, y: belowY - 1, w: tagW + 2, h: tagH + 2 };
+            if (!findCollider(belowBox)) {
+              py = belowY;
+              box = belowBox;
+              resolved = true;
+            }
           }
+          if (!resolved) {
+            const rightX = Math.round(collider.x + collider.w + 1) + 0.5;
+            if (rightX >= c.minX && rightX + tagW <= Math.min(c.maxX - 1, this.vpW - 4)) {
+              const rightBox = { x: rightX - 1, y: py - 1, w: tagW + 2, h: tagH + 2 };
+              if (!findCollider(rightBox)) {
+                px = rightX;
+                box = rightBox;
+                resolved = true;
+              }
+            }
+          }
+          if (!resolved) continue;
         }
-        if (overlaps) continue;
         placed.push(box);
         drawn += 1;
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"confine/internal/indexer"
 	"confine/internal/server"
 	"context"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +24,8 @@ func main() {
 	openUI := flag.Bool("open", true, "open desktop window or browser on startup")
 	appMode := flag.Bool("app", true, "open in a standalone desktop app window when available")
 	excludeFlag := flag.String("exclude", "", "comma-separated exclude patterns")
+	includeIgnored := flag.Bool("include-ignored", false, "include files and folders ignored by .gitignore")
+	browserFlag := flag.String("browser", "", "desktop app browser: auto, chromium, chrome, brave, edge, or executable path")
 	flag.Parse()
 
 	if *port <= 0 || *port > 65535 {
@@ -35,7 +39,10 @@ func main() {
 	}
 
 	addr := fmt.Sprintf("127.0.0.1:%d", *port)
-	srv, err := server.NewServerWithOptions(*path, addr, initialExcludes)
+	srv, err := server.NewServerWithConfig(*path, addr, indexer.IndexOptions{
+		Excludes:       initialExcludes,
+		IncludeIgnored: *includeIgnored,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to initialize server: %v\n", err)
 		os.Exit(1)
@@ -64,10 +71,15 @@ func main() {
 		maybeDetachOwnConsole()
 	}
 
+	browserPref := strings.TrimSpace(*browserFlag)
+	if browserPref == "" {
+		browserPref = strings.TrimSpace(os.Getenv("CONFINE_BROWSER"))
+	}
+
 	var appDoneCh <-chan struct{}
 	appCleanup := func() {}
 	if *openUI {
-		appDoneCh, appCleanup = launchUI(url, *appMode)
+		appDoneCh, appCleanup = launchUI(url, *appMode, browserPref)
 	}
 	defer appCleanup()
 
@@ -92,20 +104,41 @@ func main() {
 	}
 }
 
+func isEdgeExecutable(appExe string) bool {
+	base := strings.ToLower(filepath.Base(appExe))
+	return strings.Contains(base, "msedge") || strings.Contains(base, "microsoft-edge")
+}
+
+func buildChromiumAppArgs(appExe, url, profileDir string, extraFlags ...string) []string {
+	disableFeatures := "Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider"
+	if isEdgeExecutable(appExe) {
+		disableFeatures += ",msEdgeFirstRunExperience,msEdgeSidebarV2,msHubApps,msUndersideButton,EdgeCollections,msEdgeShoppingAssist"
+	}
+	args := []string{
+		"--app=" + url,
+		"--user-data-dir=" + profileDir,
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-extensions",
+		"--disable-component-extensions-with-background-pages",
+		"--disable-default-apps",
+		"--disable-sync",
+		"--disable-background-networking",
+		"--disable-component-update",
+		"--disable-features=" + disableFeatures,
+		"--window-size=1440,920",
+	}
+	args = append(args, extraFlags...)
+	return args
+}
+
 func launchChromiumApp(appExe, url string, extraFlags ...string) (<-chan struct{}, func(), bool) {
 	profileDir, err := os.MkdirTemp("", "confine-app-*")
 	if err != nil {
 		return nil, func() {}, false
 	}
 
-	args := []string{
-		"--app=" + url,
-		"--user-data-dir=" + profileDir,
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--window-size=1440,920",
-	}
-	args = append(args, extraFlags...)
+	args := buildChromiumAppArgs(appExe, url, profileDir, extraFlags...)
 
 	cmd := exec.Command(appExe, args...)
 	startedAt := time.Now()

@@ -27,6 +27,8 @@
     tree: null,
     preset: "sloc",
     excludes: [],
+    includeIgnored: false,
+    gitignoredDirCount: 0,
     nodeByPath: new Map(),
     nodeById: new Map(),
     selectedPath: null,
@@ -68,6 +70,7 @@
     workspaceSpinner: document.getElementById("workspace-spinner"),
     dirsDrawer: document.getElementById("dirs-drawer"),
     fsRoots: document.getElementById("fs-roots"),
+    dirsIncludeIgnoredBtn: document.getElementById("dirs-include-ignored-btn"),
     fsUpBtn: document.getElementById("fs-up-btn"),
     fsOpenCurrentBtn: document.getElementById("fs-open-current-btn"),
     dirsCloseBtn: document.getElementById("dirs-close-btn"),
@@ -79,6 +82,7 @@
     excludePatternInput: document.getElementById("exclude-pattern-input"),
     excludeAddBtn: document.getElementById("exclude-add-btn"),
     quickExcludeBtns: Array.from(document.querySelectorAll(".quick-exclude-btn")),
+    includeIgnoredBtn: document.getElementById("include-ignored-btn"),
     excludeClearBtn: document.getElementById("exclude-clear-btn"),
     excludesCloseBtn: document.getElementById("excludes-close-btn"),
     excludesList: document.getElementById("excludes-list"),
@@ -291,6 +295,26 @@
     resizeViewport();
   }
 
+  function syncIgnoredState(includeIgnored, gitignoredDirCount) {
+    if (typeof includeIgnored === "boolean") {
+      state.includeIgnored = includeIgnored;
+    }
+    if (typeof gitignoredDirCount === "number" && Number.isFinite(gitignoredDirCount)) {
+      state.gitignoredDirCount = Math.max(0, Math.floor(gitignoredDirCount));
+    }
+    const suffix = !state.includeIgnored && state.gitignoredDirCount > 0 ? " (" + state.gitignoredDirCount + ")" : "";
+    if (els.includeIgnoredBtn) {
+      els.includeIgnoredBtn.textContent = state.includeIgnored ? ".gitignore: Off" : ".gitignore: On" + suffix;
+      els.includeIgnoredBtn.classList.toggle("active", state.includeIgnored);
+      els.includeIgnoredBtn.setAttribute("aria-pressed", state.includeIgnored ? "true" : "false");
+    }
+    if (els.dirsIncludeIgnoredBtn) {
+      els.dirsIncludeIgnoredBtn.textContent = state.includeIgnored ? "Showing Ignored" : "Show Ignored" + suffix;
+      els.dirsIncludeIgnoredBtn.classList.toggle("active", state.includeIgnored);
+      els.dirsIncludeIgnoredBtn.setAttribute("aria-pressed", state.includeIgnored ? "true" : "false");
+    }
+  }
+
   function syncExcludesState(excludes) {
     state.excludes = Array.isArray(excludes) ? excludes.slice() : [];
     els.excludesCount.textContent = String(state.excludes.length);
@@ -351,6 +375,7 @@
     try {
       const res = await apiPostJson("/api/excludes", payload);
       syncExcludesState(res.excludes || []);
+      syncIgnoredState(Boolean(res.includeIgnored), Number(res.gitignoredDirCount || 0));
       state.fileCache.clear();
       state.inflightFiles.clear();
 
@@ -393,6 +418,39 @@
       }
     }
     return "";
+  }
+
+  function findMatchedIncludeForRelPath(relPath) {
+    if (!relPath) {
+      return "";
+    }
+    const negExact = "!" + relPath;
+    const negSlash = "!" + relPath + "/";
+    for (const pat of state.excludes) {
+      if (pat === negExact || pat === negSlash) {
+        return pat;
+      }
+    }
+    return "";
+  }
+
+  function describeIndexStatus(status) {
+    switch (status) {
+      case "gitignored":
+        return { label: "gitignored", title: "Skipped by .gitignore — click Include to override or toggle Show Ignored" };
+      case "excluded":
+        return { label: "excluded", title: "Excluded by active exclusion pattern" };
+      case "hard-skipped":
+        return { label: "skipped", title: "Hard-skipped dependency or build output directory" };
+      case "symlink":
+        return { label: "symlink", title: "Skipped symbolic link or junction" };
+      case "empty":
+        return { label: "empty", title: "Contains no indexable text source files" };
+      case "unreadable":
+        return { label: "unreadable", title: "Directory could not be read" };
+      default:
+        return null;
+    }
   }
 
   function renderFsBrowser() {
@@ -446,6 +504,16 @@
 
       mainBtn.appendChild(tag);
       mainBtn.appendChild(name);
+      if (entry.indexStatus && entry.indexStatus !== "indexed") {
+        const statusInfo = describeIndexStatus(entry.indexStatus);
+        if (statusInfo) {
+          const statusBadge = document.createElement("span");
+          statusBadge.className = "fs-entry-status" + (entry.indexStatus === "gitignored" ? " gitignored" : "");
+          statusBadge.textContent = statusInfo.label;
+          statusBadge.title = statusInfo.title;
+          mainBtn.appendChild(statusBadge);
+        }
+      }
       if (entry.isDir) {
         mainBtn.addEventListener("click", function () {
           loadFs(entry.path);
@@ -455,20 +523,38 @@
       const actions = document.createElement("div");
       actions.className = "fs-entry-actions";
 
-      if (entry.relPath) {
-        const matched = findMatchedExcludeForRelPath(entry.relPath);
+      if (entry.relPath && entry.indexStatus !== "hard-skipped" && entry.indexStatus !== "symlink") {
+        const matchedExclude = findMatchedExcludeForRelPath(entry.relPath);
+        const matchedInclude = findMatchedIncludeForRelPath(entry.relPath);
         const toggleBtn = document.createElement("button");
         toggleBtn.type = "button";
-        toggleBtn.className = "btn btn-xs" + (matched ? " active" : "");
-        toggleBtn.textContent = matched ? "Include" : "Exclude";
-        toggleBtn.title = matched ? "Remove " + matched + " from exclusions" : "Exclude " + entry.relPath;
-        toggleBtn.addEventListener("click", function () {
-          if (matched) {
-            applyExcludeMutation({ remove: matched }, "Included " + entry.relPath);
-          } else {
-            applyExcludeMutation({ add: entry.relPath }, "Excluded " + entry.relPath);
-          }
-        });
+        if (entry.indexStatus === "gitignored") {
+          const includePat = "!" + entry.relPath + (entry.isDir ? "/" : "");
+          toggleBtn.className = "btn btn-xs";
+          toggleBtn.textContent = "Include";
+          toggleBtn.title = "Override .gitignore and include " + entry.relPath;
+          toggleBtn.addEventListener("click", function () {
+            applyExcludeMutation({ add: includePat }, "Included " + entry.relPath);
+          });
+        } else if (matchedInclude) {
+          toggleBtn.className = "btn btn-xs active";
+          toggleBtn.textContent = "Included";
+          toggleBtn.title = "Remove " + matchedInclude + " override";
+          toggleBtn.addEventListener("click", function () {
+            applyExcludeMutation({ remove: matchedInclude }, "Removed override " + matchedInclude);
+          });
+        } else {
+          toggleBtn.className = "btn btn-xs" + (matchedExclude ? " active" : "");
+          toggleBtn.textContent = matchedExclude ? "Include" : "Exclude";
+          toggleBtn.title = matchedExclude ? "Remove " + matchedExclude + " from exclusions" : "Exclude " + entry.relPath;
+          toggleBtn.addEventListener("click", function () {
+            if (matchedExclude) {
+              applyExcludeMutation({ remove: matchedExclude }, "Included " + entry.relPath);
+            } else {
+              applyExcludeMutation({ add: entry.relPath }, "Excluded " + entry.relPath);
+            }
+          });
+        }
         actions.appendChild(toggleBtn);
       }
 
@@ -1502,6 +1588,7 @@
     if (Array.isArray(tree.excludes)) {
       syncExcludesState(tree.excludes);
     }
+    syncIgnoredState(Boolean(tree.includeIgnored), Number(tree.gitignoredDirCount || 0));
 
     const nodes = Array.isArray(tree.nodes) ? tree.nodes : [];
     for (const node of nodes) {
@@ -1574,6 +1661,7 @@
       els.searchClearBtn.classList.add("hidden");
 
       syncExcludesState(res.excludes || []);
+      syncIgnoredState(Boolean(res.includeIgnored), Number(res.gitignoredDirCount || 0));
 
       if (state.renderer) {
         state.renderer.setSearchHighlights({}, {}, "");
@@ -1754,6 +1842,26 @@
         applyExcludeMutation(
           { excludes: next },
           (allPresent ? "Removed " : "Applied ") + btn.textContent + " exclusions"
+        );
+      });
+    }
+
+    if (els.dirsIncludeIgnoredBtn) {
+      els.dirsIncludeIgnoredBtn.addEventListener("click", function () {
+        const next = !state.includeIgnored;
+        applyExcludeMutation(
+          { includeIgnored: next },
+          next ? "Showing .gitignore-skipped folders and files" : "Respecting .gitignore rules"
+        );
+      });
+    }
+
+    if (els.includeIgnoredBtn) {
+      els.includeIgnoredBtn.addEventListener("click", function () {
+        const next = !state.includeIgnored;
+        applyExcludeMutation(
+          { includeIgnored: next },
+          next ? "Showing .gitignore-skipped folders and files" : "Respecting .gitignore rules"
         );
       });
     }
